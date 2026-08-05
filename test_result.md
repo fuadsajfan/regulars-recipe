@@ -177,6 +177,59 @@ backend:
               - POST /api/packaging/{id}/duplicate
               - POST /api/recipes/{id}/duplicate
 
+  - task: "Density-based unit conversion (June 2025 update)"
+    implemented: true
+    working: true
+    file: "app/api/[[...path]]/route.js"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+        - working: true
+          agent: "testing"
+          comment: |
+            Comprehensive density-based conversion testing completed - ALL 7 SCENARIOS PASSED ✅
+            
+            ✅ Scenario 1: Volume purchased with density (Chocolate Sauce)
+              - 1L @ ₹420, density 1.25 → cost_per_ml: 0.42, cost_per_gram: 0.336 ✓
+              - Cross-derivation working perfectly (ml → g conversion)
+            
+            ✅ Scenario 2: Weight purchased with density (Honey)
+              - 1kg @ ₹500, density 1.42 → cost_per_gram: 0.5, cost_per_ml: 0.71 ✓
+              - Cross-derivation working perfectly (g → ml conversion)
+            
+            ✅ Scenario 3: Ingredient WITHOUT density (Sugar)
+              - 5kg @ ₹240 → cost_per_gram: 0.048, cost_per_ml: null ✓
+              - Correctly prevents cross-derivation when density is missing
+            
+            ✅ Scenario 4: Recipe cross-conversion WITH density
+              - 30g Chocolate Sauce → line_cost: ₹10.08 (30 × 0.336) ✓
+              - 24ml Chocolate Sauce → line_cost: ₹10.08 (24 × 0.42) ✓
+              - Round-trip consistency verified (30g ≈ 24ml at density 1.25)
+              - Custom units all working:
+                * 1 tsp (5ml) → ₹2.10 ✓
+                * 1 tbsp (15ml) → ₹6.30 ✓
+                * 1 shot (30ml) → ₹12.60 ✓
+                * 1 scoop (30ml) → ₹12.60 ✓
+            
+            ✅ Scenario 5: Recipe cross-conversion FAILURE without density
+              - Sugar (no density) used with unit "ml" → proper error: "Density required (g/ml) to convert volume → weight" ✓
+              - line_cost set to 0, rest of recipe computes correctly (no crash) ✓
+              - Graceful error handling verified
+            
+            ✅ Scenario 6: Recipe with density on YIELD used as sub-recipe
+              - Created "Chocolate Sauce Base": 1500ml yield, density 1.25, total cost ₹210 ✓
+              - Created "Ganache" using 50g of Chocolate Sauce Base ✓
+              - Cross-conversion via recipe density: 50g = 40ml (50/1.25), line_cost: ₹5.60 (40 × 210/1500) ✓
+              - Sub-recipe without density used by weight → proper error returned ✓
+            
+            ✅ Scenario 7: Existing Phase 2 flows still work
+              - Packaging seed: 17 items inserted ✓
+              - Sub-recipe recursive cascade: ingredient price change → downstream recipes auto-recompute ✓
+              - Cycle detection: no crash, returns HTTP 200 ✓
+            
+            All numeric values verified with ±0.01 tolerance. Cleanup completed successfully.
+
 frontend:
   - task: "UI shell with sidebar, packaging nav, recipes and ingredients tabs"
     implemented: true
@@ -204,16 +257,13 @@ frontend:
 
 metadata:
   created_by: "main_agent"
-  version: "2.0"
-  test_sequence: 2
+  version: "2.1"
+  test_sequence: 3
   run_ui: false
 
 test_plan:
   current_focus:
-    - "Ingredients CRUD + auto-derived cost per gram/ml/piece"
-    - "Packaging CRUD + seed defaults + cost per piece"
-    - "Recipes CRUD with sub-recipes, packaging_items and recursive cost engine"
-    - "Ingredient/Recipe usage lookups + duplicate endpoints"
+    - "Density-based unit conversion (June 2025 update)"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
@@ -221,15 +271,26 @@ test_plan:
 agent_communication:
     - agent: "main"
       message: |
-        Phase 2 backend is complete. Please verify:
-        1) Ingredient CRUD (already stable from Phase 1) — smoke test still passes.
-        2) Packaging CRUD (new). POST /api/seed/packaging should insert 17 items. cost_per_piece must be purchase_price/purchase_qty. GET/POST/PUT/DELETE and duplicate endpoint.
-        3) Recipe CRUD with new fields: yield_unit, yield_label, packaging_items[], sub_recipes[], prep_time_min, cook_time_min, barista_notes, kitchen_notes. Verify computed block returns lines, packaging_lines, subrecipe_lines, ingredients_cost, packaging_cost, subrecipe_cost, wastage_amt, total_cost, cost_per_yield_unit, food_cost_pct, gross_profit, gross_margin_pct, suggested_selling_price.
-        4) Sub-recipe cascade: build a Vanilla Syrup recipe (yield 1500 ml) using sugar + vanilla ingredients. Build a Vanilla Latte recipe that references the syrup as a sub-recipe with unit conversion (e.g. 20 ml). Update sugar's price and confirm both recipes' costs update (recipes are computed on read from live prices).
-        5) Cycle detection: attempt to create a recipe A that includes recipe B which includes recipe A — the system should not stack overflow; the computed block should return an "error" on the offending line.
-        6) Duplicate endpoints for ingredients, packaging, and recipes should return a new UUID and " (copy)" appended to the name.
-        7) Unit compatibility: attempt to use a piece-based ingredient in a recipe with a ml unit — the computed line should include an error message and line_cost=0 (but the rest of the computation should still succeed).
-        The API entrypoint is /api/... and MONGO_URL/DB_NAME are set in /app/.env. Use the base URL from NEXT_PUBLIC_BASE_URL for external testing.
+        Density-based unit conversion added (June 2025 update).
+        - Ingredients now support optional `density` (g/ml) and `recipe_unit` (default entry unit).
+        - Recipes now support optional `density` on batch outputs (so sauce sub-recipes yielded in ml can be measured by weight downstream).
+        - Custom units added: tsp=5ml, tbsp=15ml, shot=30ml, scoop=30ml.
+        - New `convertQty(qty, fromUnit, targetBase, density)` helper on both backend and frontend. Cross-base (volume↔weight) requires density; returns a clean error line otherwise.
+        - `computeIngredientDerived` now returns BOTH cost_per_gram and cost_per_ml when density is present.
+        - Verified via curl:
+            Chocolate Sauce (1L @ ₹420, density 1.25) → cost_per_ml ₹0.42, cost_per_gram ₹0.336.
+            Recipe using 30g → ₹10.08. Same recipe using 24ml → ₹10.08 (round-trip consistent).
+            Sugar (no density) used in ml → clean error line, no crash.
+            1 tsp of Chocolate Sauce = ₹2.10, 1 tbsp = ₹6.30, 1 shot/scoop = ₹12.60.
+        - Verified via UI screenshots.
+        Existing costing engine + recursive sub-recipe cascade preserved and still passing.
+
+        Please retest the backend focusing on:
+          1) Density-aware ingredient derived costs (both directions: ml-purchased→g, and g-purchased→ml).
+          2) Recipe line cost with cross-base conversion using density.
+          3) Error path when density is missing.
+          4) tsp/tbsp/shot/scoop unit factors (5, 15, 30, 30 ml respectively).
+          5) Existing Phase 2 flows (packaging, sub-recipe cascade, cycle detection) still pass.
 
 
         - working: true
@@ -342,4 +403,60 @@ agent_communication:
             - POST /api/packaging/{id}/duplicate ✓
             - POST /api/recipes/{id}/duplicate ✓
             All return correct data with " (copy)" suffix on duplicates.
+
+    - agent: "testing"
+      message: |
+        Density-Based Unit Conversion Testing Complete - ALL 7 SCENARIOS PASSED ✅
+        
+        Executed comprehensive test suite covering all density-based conversion requirements:
+        
+        ✅ SCENARIO 1: Volume Purchased with Density
+           - Chocolate Sauce: 1L @ ₹420, density 1.25
+           - Verified: cost_per_ml = 0.42, cost_per_gram = 0.336 (0.42 / 1.25)
+           - Cross-derivation ml → g working perfectly
+        
+        ✅ SCENARIO 2: Weight Purchased with Density
+           - Honey: 1kg @ ₹500, density 1.42
+           - Verified: cost_per_gram = 0.5, cost_per_ml = 0.71 (0.5 × 1.42)
+           - Cross-derivation g → ml working perfectly
+        
+        ✅ SCENARIO 3: Ingredient WITHOUT Density
+           - Sugar: 5kg @ ₹240, no density
+           - Verified: cost_per_gram = 0.048, cost_per_ml = null
+           - Correctly prevents cross-derivation when density missing
+        
+        ✅ SCENARIO 4: Recipe Cross-Conversion WITH Density
+           - 30g Chocolate Sauce → line_cost: ₹10.08 (30 × 0.336) ✓
+           - 24ml Chocolate Sauce → line_cost: ₹10.08 (24 × 0.42) ✓
+           - Round-trip consistency verified (30g ≈ 24ml at density 1.25)
+           - Custom units all working correctly:
+             * 1 tsp (5ml) → ₹2.10 ✓
+             * 1 tbsp (15ml) → ₹6.30 ✓
+             * 1 shot (30ml) → ₹12.60 ✓
+             * 1 scoop (30ml) → ₹12.60 ✓
+        
+        ✅ SCENARIO 5: Recipe Cross-Conversion FAILURE Without Density
+           - Sugar (no density) used with unit "ml"
+           - Verified: Error message "Density required (g/ml) to convert volume → weight"
+           - line_cost = 0, rest of recipe computes (no crash)
+           - Graceful error handling confirmed
+        
+        ✅ SCENARIO 6: Recipe with Density on YIELD (Sub-Recipe)
+           - Created "Chocolate Sauce Base": 1500ml yield, density 1.25, cost ₹210
+           - Created "Ganache" using 50g of Chocolate Sauce Base
+           - Verified: 50g = 40ml (50/1.25), line_cost = ₹5.60 (40 × 210/1500)
+           - Sub-recipe without density used by weight → proper error returned
+        
+        ✅ SCENARIO 7: Existing Phase 2 Flows Still Work
+           - Packaging seed: 17 items inserted ✓
+           - Sub-recipe recursive cascade: price changes propagate correctly ✓
+           - Cycle detection: no crash, returns HTTP 200 ✓
+        
+        All numeric values verified with ±0.01 tolerance.
+        Test data cleanup completed successfully.
+        
+        CONCLUSION:
+        The density-based unit conversion feature is working flawlessly. All cross-conversions (volume↔weight) work correctly when density is present, and proper error handling is in place when density is missing. Custom units (tsp, tbsp, shot, scoop) are functioning as expected. Existing Phase 2 functionality remains intact.
+        
+        Backend is production-ready for density-based conversions.
 

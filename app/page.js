@@ -23,7 +23,8 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 
-const UNITS = ['kg', 'g', 'l', 'ml', 'piece']
+const UNITS = ['kg', 'g', 'l', 'ml', 'tsp', 'tbsp', 'shot', 'scoop', 'piece']
+const PURCHASE_UNITS = ['kg', 'g', 'l', 'ml', 'piece'] // ingredients are purchased in bulk units, not recipe portions
 const YIELD_UNITS = [
   { v: 'piece', label: 'piece / serving' },
   { v: 'ml', label: 'ml (liquid)' },
@@ -47,10 +48,39 @@ const NAV = [
 const fmt = (n, d = 2) => n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d })
 const rupees = (n, d = 2) => `₹${fmt(n, d)}`
 
-const FACTORS = { kg: 1000, g: 1, l: 1000, ml: 1, piece: 1 }
-const BASES = { kg: 'g', g: 'g', l: 'ml', ml: 'ml', piece: 'piece' }
+// Unit factors (into base) and their base categories. Cross-conversion between g and ml requires density.
+const FACTORS = { kg: 1000, g: 1, l: 1000, litre: 1000, ml: 1, tsp: 5, tbsp: 15, shot: 30, scoop: 30, piece: 1, pcs: 1 }
+const BASES   = { kg: 'g',  g: 'g', l: 'ml',  litre: 'ml',   ml: 'ml', tsp: 'ml', tbsp: 'ml', shot: 'ml', scoop: 'ml', piece: 'piece', pcs: 'piece' }
 const baseUnitFor = (u) => BASES[(u || '').toLowerCase()] || null
-const compatibleUnitsFor = (b) => b === 'g' ? ['g', 'kg'] : b === 'ml' ? ['ml', 'l'] : b === 'piece' ? ['piece'] : UNITS
+
+// Given the ingredient's purchase base and whether density is available, which recipe units are valid?
+function compatibleUnitsFor(purchaseBase, hasDensity) {
+  if (purchaseBase === 'piece') return ['piece']
+  const mass = ['g', 'kg']
+  const vol  = ['ml', 'l', 'tsp', 'tbsp', 'shot', 'scoop']
+  if (purchaseBase === 'g')  return hasDensity ? [...mass, ...vol] : mass
+  if (purchaseBase === 'ml') return hasDensity ? [...vol, ...mass] : vol
+  return UNITS
+}
+
+// Convert qty from `fromUnit` into `targetBase` (g|ml|piece) using density (g/ml) if crossing.
+// Returns { qty, error? }
+function convertQty(qty, fromUnit, targetBase, density) {
+  const u = (fromUnit || '').toLowerCase()
+  const f = FACTORS[u], b = BASES[u]
+  if (f == null || !b) return { error: 'Invalid unit' }
+  const inOwnBase = Number(qty || 0) * f
+  if (b === targetBase) return { qty: inOwnBase }
+  if (b === 'ml' && targetBase === 'g') {
+    if (!density || density <= 0) return { error: 'Density required (g/ml) to convert volume → weight' }
+    return { qty: inOwnBase * Number(density) }
+  }
+  if (b === 'g' && targetBase === 'ml') {
+    if (!density || density <= 0) return { error: 'Density required (g/ml) to convert weight → volume' }
+    return { qty: inOwnBase / Number(density) }
+  }
+  return { error: `Cannot convert ${b} to ${targetBase}` }
+}
 
 function statusTone(fcp) {
   if (fcp == null) return { badge: 'border-border text-muted-foreground bg-secondary/50', text: 'text-muted-foreground', label: 'no price' }
@@ -58,7 +88,7 @@ function statusTone(fcp) {
   if (fcp <= 40) return { badge: 'border-orange-500/40 text-orange-400 bg-orange-500/10', text: 'text-orange-400', label: 'Review pricing' }
   return { badge: 'border-red-500/40 text-red-400 bg-red-500/10', text: 'text-red-400', label: 'Poor margin' }
 }
-function defaultUnitFor(ing) { if (!ing) return 'g'; const b = baseUnitFor(ing.purchase_unit); return b || 'g' }
+function defaultUnitFor(ing) { if (!ing) return 'g'; if (ing.recipe_unit) return ing.recipe_unit; const b = baseUnitFor(ing.purchase_unit); return b || 'g' }
 
 const Field = ({ label, children, className = '' }) => (
   <div className={`space-y-1.5 ${className}`}>
@@ -288,22 +318,33 @@ function IngredientsView({ ingredients, recipes, onChange, onOpenDetail }) {
 }
 
 function IngredientDialog({ open, onOpenChange, editing, onSaved }) {
-  const [form, setForm] = useState({ name: '', category: '', supplier: '', purchase_qty: '', purchase_unit: 'kg', purchase_price: '' })
+  const [form, setForm] = useState({ name: '', category: '', supplier: '', purchase_qty: '', purchase_unit: 'kg', purchase_price: '', density: '', recipe_unit: '' })
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (open) {
       if (editing) setForm({ name: editing.name || '', category: editing.category || '', supplier: editing.supplier || '',
-        purchase_qty: editing.purchase_qty ?? '', purchase_unit: editing.purchase_unit || 'kg', purchase_price: editing.purchase_price ?? '' })
-      else setForm({ name: '', category: '', supplier: '', purchase_qty: '', purchase_unit: 'kg', purchase_price: '' })
+        purchase_qty: editing.purchase_qty ?? '', purchase_unit: editing.purchase_unit || 'kg', purchase_price: editing.purchase_price ?? '',
+        density: editing.density ?? '', recipe_unit: editing.recipe_unit || '' })
+      else setForm({ name: '', category: '', supplier: '', purchase_qty: '', purchase_unit: 'kg', purchase_price: '', density: '', recipe_unit: '' })
     }
   }, [open, editing])
 
   const derived = useMemo(() => {
     const qty = Number(form.purchase_qty), price = Number(form.purchase_price)
     if (!qty || !price || !FACTORS[form.purchase_unit]) return null
-    return { cpb: price / (qty * FACTORS[form.purchase_unit]), base: BASES[form.purchase_unit] }
+    const purchaseBase = BASES[form.purchase_unit]
+    const cpb = price / (qty * FACTORS[form.purchase_unit])
+    const density = form.density !== '' ? Number(form.density) : null
+    let cpg = null, cpm = null
+    if (purchaseBase === 'g') { cpg = cpb; if (density > 0) cpm = cpb * density }
+    else if (purchaseBase === 'ml') { cpm = cpb; if (density > 0) cpg = cpb / density }
+    return { cpb, base: purchaseBase, cpg, cpm, density }
   }, [form])
+
+  const hasDensity = form.density !== '' && Number(form.density) > 0
+  const purchaseBase = BASES[form.purchase_unit]
+  const recipeUnitOptions = purchaseBase === 'piece' ? ['piece'] : (hasDensity ? ['g', 'kg', 'ml', 'l', 'tsp', 'tbsp', 'shot', 'scoop'] : purchaseBase === 'g' ? ['g', 'kg'] : ['ml', 'l', 'tsp', 'tbsp', 'shot', 'scoop'])
 
   const save = async () => {
     if (!form.name || !form.purchase_qty || !form.purchase_price) { toast.error('Fill name, quantity and price'); return }
@@ -320,7 +361,7 @@ function IngredientDialog({ open, onOpenChange, editing, onSaved }) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="bg-card border-border sm:max-w-[520px]">
+      <DialogContent className="bg-card border-border sm:max-w-[560px] max-h-[90vh] overflow-y-auto">
         <DialogHeader><DialogTitle>{editing ? 'Edit ingredient' : 'New ingredient'}</DialogTitle></DialogHeader>
         <div className="space-y-4 py-2">
           <Field label="Ingredient name"><Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Whole Milk" /></Field>
@@ -335,18 +376,55 @@ function IngredientDialog({ open, onOpenChange, editing, onSaved }) {
           </div>
           <div className="grid grid-cols-3 gap-3">
             <Field label="Purchase qty"><Input type="number" step="any" value={form.purchase_qty} onChange={(e) => setForm({ ...form, purchase_qty: e.target.value })} /></Field>
-            <Field label="Unit">
+            <Field label="Purchase unit">
               <Select value={form.purchase_unit} onValueChange={(v) => setForm({ ...form, purchase_unit: v })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>{UNITS.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}</SelectContent>
+                <SelectContent>{PURCHASE_UNITS.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}</SelectContent>
               </Select>
             </Field>
-            <Field label="Price (₹)"><Input type="number" step="any" value={form.purchase_price} onChange={(e) => setForm({ ...form, purchase_price: e.target.value })} /></Field>
+            <Field label="Purchase price (₹)"><Input type="number" step="any" value={form.purchase_price} onChange={(e) => setForm({ ...form, purchase_price: e.target.value })} /></Field>
           </div>
+
+          {purchaseBase !== 'piece' && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={<span>Density <span className="text-muted-foreground/70">(g/ml, optional)</span></span>}>
+                <Input type="number" step="0.01" value={form.density} onChange={(e) => setForm({ ...form, density: e.target.value })} placeholder="e.g. 1.03 for milk" />
+              </Field>
+              <Field label="Recipe measurement unit">
+                <Select value={form.recipe_unit || ''} onValueChange={(v) => setForm({ ...form, recipe_unit: v === '__none__' ? '' : v })}>
+                  <SelectTrigger><SelectValue placeholder="Auto (base unit)" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">Auto (base unit)</SelectItem>
+                    {recipeUnitOptions.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+          )}
+
           {derived && (
-            <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 flex items-center gap-3">
-              <Sparkles className="w-4 h-4 text-primary" />
-              <div className="text-sm"><span className="text-muted-foreground">Auto-calculated:</span> <span className="text-primary font-medium">{rupees(derived.cpb, 4)}</span> <span className="text-muted-foreground">per {derived.base}</span></div>
+            <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 space-y-1.5">
+              <div className="flex items-center gap-2 text-[12px] text-primary/90"><Sparkles className="w-3.5 h-3.5" /> Auto-calculated cost</div>
+              <div className={`grid ${purchaseBase === 'piece' ? 'grid-cols-1' : 'grid-cols-2'} gap-3 text-sm tabular-nums`}>
+                {purchaseBase !== 'ml' && derived.cpg != null && (
+                  <div><div className="text-[10.5px] uppercase text-muted-foreground tracking-wider">per gram</div><div className="text-primary font-medium">{rupees(derived.cpg, 4)}</div></div>
+                )}
+                {purchaseBase === 'ml' && (
+                  <div><div className="text-[10.5px] uppercase text-muted-foreground tracking-wider">per ml</div><div className="text-primary font-medium">{rupees(derived.cpm, 4)}</div></div>
+                )}
+                {purchaseBase === 'g' && derived.cpm != null && (
+                  <div><div className="text-[10.5px] uppercase text-muted-foreground tracking-wider">per ml <span className="text-[9px] text-muted-foreground">(via density)</span></div><div className="text-primary font-medium">{rupees(derived.cpm, 4)}</div></div>
+                )}
+                {purchaseBase === 'ml' && derived.cpg != null && (
+                  <div><div className="text-[10.5px] uppercase text-muted-foreground tracking-wider">per gram <span className="text-[9px] text-muted-foreground">(via density)</span></div><div className="text-primary font-medium">{rupees(derived.cpg, 4)}</div></div>
+                )}
+                {purchaseBase === 'piece' && (
+                  <div><div className="text-[10.5px] uppercase text-muted-foreground tracking-wider">per piece</div><div className="text-primary font-medium">{rupees(derived.cpb, 4)}</div></div>
+                )}
+              </div>
+              {!derived.density && purchaseBase !== 'piece' && (
+                <div className="text-[11px] text-muted-foreground pt-1">💡 Add density to enable both g and ml pricing (needed for volume↔weight recipe conversions).</div>
+              )}
             </div>
           )}
         </div>
@@ -677,13 +755,14 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
   const [form, setForm] = useState(() => existing ? {
     id: existing.id, name: existing.name || '', category: existing.category || '',
     yield_qty: existing.yield_qty || 1, yield_unit: existing.yield_unit || 'piece', yield_label: existing.yield_label || 'serving',
+    density: existing.density ?? '',
     notes: existing.notes || '', barista_notes: existing.barista_notes || '', kitchen_notes: existing.kitchen_notes || '',
     prep_time_min: existing.prep_time_min || 0, cook_time_min: existing.cook_time_min || 0,
     ingredients: existing.ingredients || [], packaging_items: existing.packaging_items || [], sub_recipes: existing.sub_recipes || [],
     labour_cost: existing.labour_cost || 0, wastage_pct: existing.wastage_pct || 0,
     selling_price: existing.selling_price ?? '', target_food_cost_pct: existing.target_food_cost_pct ?? 30,
   } : {
-    id: null, name: '', category: '', yield_qty: 1, yield_unit: 'piece', yield_label: 'serving',
+    id: null, name: '', category: '', yield_qty: 1, yield_unit: 'piece', yield_label: 'serving', density: '',
     notes: '', barista_notes: '', kitchen_notes: '', prep_time_min: 0, cook_time_min: 0,
     ingredients: [], packaging_items: [], sub_recipes: [],
     labour_cost: 0, wastage_pct: 0, selling_price: '', target_food_cost_pct: 30,
@@ -707,11 +786,13 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
       const lines = (rec.ingredients || []).map((li) => {
         const ing = ingredientMap[li.ingredient_id]
         if (!ing) return { ...li, name: '—', line_cost: 0, error: 'Choose ingredient' }
-        const f = FACTORS[ing.purchase_unit]; const b = BASES[ing.purchase_unit]
+        const purchaseB = BASES[ing.purchase_unit]
+        const f = FACTORS[ing.purchase_unit]
+        if (!purchaseB || !f) return { ...li, name: ing.name, line_cost: 0, error: 'Invalid ingredient unit' }
         const cpb = Number(ing.purchase_price) / (Number(ing.purchase_qty) * f)
-        const rF = FACTORS[li.unit]; const rB = BASES[li.unit]
-        if (rB !== b) return { ...li, name: ing.name, line_cost: 0, error: `${rB || '?'} vs ${b}` }
-        return { ...li, name: ing.name, line_cost: Number(li.qty || 0) * rF * cpb }
+        const conv = convertQty(li.qty, li.unit, purchaseB, ing.density)
+        if (conv.error) return { ...li, name: ing.name, line_cost: 0, error: conv.error }
+        return { ...li, name: ing.name, line_cost: conv.qty * cpb }
       })
       const pkgLines = (rec.packaging_items || []).map((li) => {
         const p = packagingMap[li.packaging_id]
@@ -725,11 +806,11 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
         const subC = computeOne(sub, ns)
         if (subC.error) return { ...li, name: sub.name, line_cost: 0, error: subC.error }
         const yU = (sub.yield_unit || 'piece').toLowerCase()
-        const rB = BASES[li.unit]; const rF = FACTORS[li.unit]
-        if (rB !== yU) return { ...li, name: sub.name, line_cost: 0, error: `${rB || '?'} vs ${yU}` }
+        const conv = convertQty(li.qty, li.unit, yU, sub.density)
+        if (conv.error) return { ...li, name: sub.name, line_cost: 0, error: conv.error }
         const subYQ = Math.max(Number(sub.yield_qty || 1), 1)
         const cpu = subC.total_cost / subYQ
-        return { ...li, name: sub.name, line_cost: Number(li.qty || 0) * rF * cpu }
+        return { ...li, name: sub.name, line_cost: conv.qty * cpu }
       })
       const ing_cost = lines.reduce((s, l) => s + (l.line_cost || 0), 0)
       const pkg_cost = pkgLines.reduce((s, l) => s + (l.line_cost || 0), 0)
@@ -855,6 +936,11 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
               <Field label="Cook time (min)"><Input type="number" step="1" value={form.cook_time_min} onChange={(e) => setForm({ ...form, cook_time_min: e.target.value })} /></Field>
               <Field label="Total time"><div className="h-9 px-3 flex items-center rounded-md border border-border bg-secondary/40 text-sm tabular-nums text-muted-foreground"><Clock className="w-3.5 h-3.5 mr-2" /> {totalTime} min</div></Field>
               <Field label="Wastage %"><Input type="number" step="any" value={form.wastage_pct} onChange={(e) => setForm({ ...form, wastage_pct: e.target.value })} /></Field>
+              {form.yield_unit !== 'piece' && (
+                <Field label={<span className="inline-flex items-center gap-1">Density (g/ml, optional)<span className="text-[10px] text-muted-foreground">— for sub-recipe cross-conv.</span></span>}>
+                  <Input type="number" step="0.01" value={form.density} onChange={(e) => setForm({ ...form, density: e.target.value })} placeholder="e.g. 1.25" />
+                </Field>
+              )}
             </CardContent>
           </Card>
 
@@ -880,7 +966,7 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
               )}
               {form.ingredients.map((li, idx) => {
                 const ing = ingredientMap[li.ingredient_id]
-                const compat = ing ? compatibleUnitsFor(baseUnitFor(ing.purchase_unit)) : UNITS
+                const compat = ing ? compatibleUnitsFor(baseUnitFor(ing.purchase_unit), Number(ing.density) > 0) : UNITS
                 const line = computed.lines?.[idx] || {}
                 const scaledQty = Number(li.qty || 0) * scale
                 return (
@@ -934,7 +1020,7 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
               {form.sub_recipes.map((li, idx) => {
                 const sub = recipeMap[li.recipe_id]
                 const yU = sub?.yield_unit || 'piece'
-                const compat = compatibleUnitsFor(yU)
+                const compat = compatibleUnitsFor(yU, Number(sub?.density) > 0)
                 const line = computed.subLines?.[idx] || {}
                 return (
                   <div key={idx} className="grid grid-cols-12 gap-2 items-start">

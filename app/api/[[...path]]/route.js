@@ -14,56 +14,89 @@ async function getDb() {
   return cachedClient.db(DB_NAME)
 }
 
-// Base units: 'g' for mass, 'ml' for volume, 'piece' for count.
-const FACTORS = { kg: 1000, g: 1, l: 1000, litre: 1000, ml: 1, piece: 1, pcs: 1 }
-const BASES = { kg: 'g', g: 'g', l: 'ml', litre: 'ml', ml: 'ml', piece: 'piece', pcs: 'piece' }
-const toBase = (qty, unit) => {
-  const u = (unit || '').toLowerCase()
-  const f = FACTORS[u]; const b = BASES[u]
-  if (!f) return null
-  return { base: b, qty: Number(qty) * f }
+// ---------- Units ----------
+// Base units: 'g' (mass), 'ml' (volume), 'piece' (count)
+// Cross-conversion between g and ml requires density (g/ml) on the source item.
+const UNITS = {
+  kg:    { base: 'g',     factor: 1000 },
+  g:     { base: 'g',     factor: 1 },
+  l:     { base: 'ml',    factor: 1000 },
+  litre: { base: 'ml',    factor: 1000 },
+  ml:    { base: 'ml',    factor: 1 },
+  tsp:   { base: 'ml',    factor: 5 },
+  tbsp:  { base: 'ml',    factor: 15 },
+  shot:  { base: 'ml',    factor: 30 },
+  scoop: { base: 'ml',    factor: 30 },
+  piece: { base: 'piece', factor: 1 },
+  pcs:   { base: 'piece', factor: 1 },
+}
+const unitInfo = (u) => UNITS[(u || '').toLowerCase()] || null
+
+// Convert `qty` from `fromUnit` into a specific target base (g/ml/piece).
+// Returns { qty, error? }. Uses density (g/ml) when crossing volume<->weight.
+function convertQty(qty, fromUnit, targetBase, density) {
+  const u = unitInfo(fromUnit)
+  if (!u) return { error: 'Invalid unit' }
+  const inOwnBase = Number(qty) * u.factor
+  if (u.base === targetBase) return { qty: inOwnBase }
+  // Cross conversion volume <-> weight requires density
+  if (u.base === 'ml' && targetBase === 'g') {
+    if (!density || density <= 0) return { error: 'Density required (g/ml) to convert volume → weight' }
+    return { qty: inOwnBase * Number(density) }
+  }
+  if (u.base === 'g' && targetBase === 'ml') {
+    if (!density || density <= 0) return { error: 'Density required (g/ml) to convert weight → volume' }
+    return { qty: inOwnBase / Number(density) }
+  }
+  return { error: `Cannot convert ${u.base} to ${targetBase}` }
 }
 
 function computeIngredientDerived(ing) {
-  const conv = toBase(ing.purchase_qty, ing.purchase_unit)
-  if (!conv || !ing.purchase_price || conv.qty <= 0) return { base_unit: null, cost_per_base: 0, cost_per_gram: null, cost_per_ml: null, cost_per_piece: null }
-  const cpb = Number(ing.purchase_price) / conv.qty
-  return {
-    base_unit: conv.base, cost_per_base: cpb,
-    cost_per_gram: conv.base === 'g' ? cpb : null,
-    cost_per_ml: conv.base === 'ml' ? cpb : null,
-    cost_per_piece: conv.base === 'piece' ? cpb : null,
+  const u = unitInfo(ing.purchase_unit)
+  const qty = Number(ing.purchase_qty || 0)
+  const price = Number(ing.purchase_price || 0)
+  if (!u || !qty || !price) return { base_unit: null, cost_per_base: 0, cost_per_gram: null, cost_per_ml: null, cost_per_piece: null }
+  const purchaseInBase = qty * u.factor
+  const cost_per_base = price / purchaseInBase
+  const density = Number(ing.density || 0) || null
+  let cost_per_gram = null, cost_per_ml = null, cost_per_piece = null
+  if (u.base === 'g') {
+    cost_per_gram = cost_per_base
+    if (density) cost_per_ml = cost_per_base * density // 1ml weighs density grams
+  } else if (u.base === 'ml') {
+    cost_per_ml = cost_per_base
+    if (density) cost_per_gram = cost_per_base / density // 1g = 1/density ml
+  } else if (u.base === 'piece') {
+    cost_per_piece = cost_per_base
   }
+  return { base_unit: u.base, cost_per_base, cost_per_gram, cost_per_ml, cost_per_piece, density }
 }
 
 function computePackagingDerived(p) {
-  // Packaging is always piece
   const qty = Number(p.purchase_qty || 0)
   const price = Number(p.purchase_price || 0)
-  const cost_per_piece = qty > 0 ? price / qty : 0
-  return { cost_per_piece }
+  return { cost_per_piece: qty > 0 ? price / qty : 0 }
 }
 
-// Recursive recipe cost engine. Returns { total_cost, cost_per_yield_unit, ... }
 function computeRecipe(recipe, ingredientMap, packagingMap, recipeMap, seen = new Set()) {
   if (recipe.id && seen.has(recipe.id)) {
-    return { total_cost: 0, cost_per_yield_unit: 0, ingredients_cost: 0, packaging_cost: 0, subrecipe_cost: 0,
-      labour_cost: 0, wastage_amt: 0, subtotal: 0, yield_qty: 1, cost_per_serving: 0,
-      lines: [], packaging_lines: [], subrecipe_lines: [], selling_price: null, target_food_cost_pct: null,
-      food_cost_pct: null, gross_profit: null, gross_margin_pct: null, suggested_selling_price: null,
-      error: 'Circular sub-recipe reference' }
+    return { total_cost: 0, cost_per_yield_unit: 0, cost_per_serving: 0, ingredients_cost: 0, packaging_cost: 0, subrecipe_cost: 0,
+      labour_cost: 0, wastage_amt: 0, subtotal: 0, yield_qty: 1, lines: [], packaging_lines: [], subrecipe_lines: [],
+      selling_price: null, target_food_cost_pct: null, food_cost_pct: null, gross_profit: null, gross_margin_pct: null,
+      suggested_selling_price: null, error: 'Circular sub-recipe reference' }
   }
   const nextSeen = new Set(seen); if (recipe.id) nextSeen.add(recipe.id)
 
   const lines = (recipe.ingredients || []).map((li) => {
     const ing = ingredientMap[li.ingredient_id]
     if (!ing) return { ...li, ingredient_name: 'Unknown', line_cost: 0, error: 'Ingredient missing' }
-    const derived = computeIngredientDerived(ing)
-    const conv = toBase(li.qty, li.unit)
-    if (!conv || !derived.base_unit) return { ...li, ingredient_name: ing.name, line_cost: 0, error: 'Invalid unit' }
-    if (conv.base !== derived.base_unit) return { ...li, ingredient_name: ing.name, line_cost: 0, error: `Unit mismatch (${conv.base} vs ${derived.base_unit})` }
+    const purchaseU = unitInfo(ing.purchase_unit)
+    if (!purchaseU) return { ...li, ingredient_name: ing.name, line_cost: 0, error: 'Invalid ingredient unit' }
+    const cpb = Number(ing.purchase_price) / (Number(ing.purchase_qty) * purchaseU.factor)
+    const conv = convertQty(li.qty, li.unit, purchaseU.base, ing.density)
+    if (conv.error) return { ingredient_id: li.ingredient_id, ingredient_name: ing.name, qty: Number(li.qty), unit: li.unit, line_cost: 0, error: conv.error }
     return { ingredient_id: li.ingredient_id, ingredient_name: ing.name, qty: Number(li.qty), unit: li.unit,
-      base_qty: conv.qty, base_unit: conv.base, cost_per_base: derived.cost_per_base, line_cost: conv.qty * derived.cost_per_base }
+      base_qty: conv.qty, base_unit: purchaseU.base, cost_per_base: cpb, line_cost: conv.qty * cpb }
   })
 
   const packaging_lines = (recipe.packaging_items || []).map((li) => {
@@ -79,12 +112,9 @@ function computeRecipe(recipe, ingredientMap, packagingMap, recipeMap, seen = ne
     const subC = computeRecipe(sub, ingredientMap, packagingMap, recipeMap, nextSeen)
     if (subC.error) return { ...li, name: sub.name, line_cost: 0, error: subC.error }
     const yUnit = (sub.yield_unit || 'piece').toLowerCase()
-    const conv = toBase(li.qty, li.unit)
-    if (!conv) return { ...li, name: sub.name, line_cost: 0, error: 'Invalid unit' }
-    if (conv.base !== yUnit) return { ...li, name: sub.name, line_cost: 0, error: `Unit mismatch (${conv.base} vs ${yUnit})` }
+    const conv = convertQty(li.qty, li.unit, yUnit, sub.density)
+    if (conv.error) return { ...li, name: sub.name, line_cost: 0, error: conv.error }
     const subYieldQty = Math.max(Number(sub.yield_qty || 1), 1)
-    // subC.total_cost is total; cost per one base unit of yield = total_cost / (yield_qty in base units)
-    // But yield_qty is already expressed in yield_unit (which is the base unit), so:
     const cost_per_yield_base = subC.total_cost / subYieldQty
     return { recipe_id: li.recipe_id, name: sub.name, qty: Number(li.qty), unit: li.unit, base_qty: conv.qty,
       cost_per_yield_base, line_cost: conv.qty * cost_per_yield_base }
@@ -100,7 +130,7 @@ function computeRecipe(recipe, ingredientMap, packagingMap, recipeMap, seen = ne
   const total_cost = subtotal + wastage_amt
   const yield_qty = Math.max(Number(recipe.yield_qty || 1), 1)
   const cost_per_yield_unit = total_cost / yield_qty
-  const cost_per_serving = cost_per_yield_unit // alias
+  const cost_per_serving = cost_per_yield_unit
 
   const selling_price = recipe.selling_price != null && recipe.selling_price !== '' ? Number(recipe.selling_price) : null
   const target = recipe.target_food_cost_pct != null && recipe.target_food_cost_pct !== '' ? Number(recipe.target_food_cost_pct) : null
@@ -112,8 +142,8 @@ function computeRecipe(recipe, ingredientMap, packagingMap, recipeMap, seen = ne
   }
   if (target && target > 0) suggested_selling_price = cost_per_serving / (target / 100)
 
-  return { lines, packaging_lines, subrecipe_lines, ingredients_cost, packaging_cost, subrecipe_cost,
-    labour_cost, wastage_pct, wastage_amt, subtotal, total_cost, yield_qty, yield_unit: recipe.yield_unit || 'piece',
+  return { lines, packaging_lines, subrecipe_lines, ingredients_cost, packaging_cost, subrecipe_cost, labour_cost,
+    wastage_pct, wastage_amt, subtotal, total_cost, yield_qty, yield_unit: recipe.yield_unit || 'piece',
     cost_per_yield_unit, cost_per_serving, selling_price, target_food_cost_pct: target,
     food_cost_pct, gross_profit, gross_margin_pct, suggested_selling_price }
 }
@@ -124,26 +154,39 @@ async function loadMaps(db) {
     db.collection('packaging').find({}).toArray(),
     db.collection('recipes').find({}).toArray(),
   ])
-  const ingredientMap = Object.fromEntries(ingredients.map((i) => [i.id, i]))
-  const packagingMap = Object.fromEntries(packaging.map((i) => [i.id, i]))
-  const recipeMap = Object.fromEntries(recipes.map((i) => [i.id, i]))
-  return { ingredients, packaging, recipes, ingredientMap, packagingMap, recipeMap }
+  return {
+    ingredients, packaging, recipes,
+    ingredientMap: Object.fromEntries(ingredients.map((i) => [i.id, i])),
+    packagingMap: Object.fromEntries(packaging.map((i) => [i.id, i])),
+    recipeMap: Object.fromEntries(recipes.map((i) => [i.id, i])),
+  }
 }
 
-function cleanIngredientLines(arr) {
-  return Array.isArray(arr) ? arr.filter((li) => li && li.ingredient_id).map((li) => ({
-    ingredient_id: li.ingredient_id, qty: Number(li.qty || 0), unit: (li.unit || '').toLowerCase(),
-  })) : []
-}
-function cleanPackagingLines(arr) {
-  return Array.isArray(arr) ? arr.filter((li) => li && li.packaging_id).map((li) => ({
-    packaging_id: li.packaging_id, qty: Number(li.qty || 0),
-  })) : []
-}
-function cleanSubrecipeLines(arr) {
-  return Array.isArray(arr) ? arr.filter((li) => li && li.recipe_id).map((li) => ({
-    recipe_id: li.recipe_id, qty: Number(li.qty || 0), unit: (li.unit || '').toLowerCase(),
-  })) : []
+const cleanIngredientLines = (arr) => Array.isArray(arr) ? arr.filter((li) => li && li.ingredient_id).map((li) => ({
+  ingredient_id: li.ingredient_id, qty: Number(li.qty || 0), unit: (li.unit || '').toLowerCase(),
+})) : []
+const cleanPackagingLines = (arr) => Array.isArray(arr) ? arr.filter((li) => li && li.packaging_id).map((li) => ({
+  packaging_id: li.packaging_id, qty: Number(li.qty || 0),
+})) : []
+const cleanSubrecipeLines = (arr) => Array.isArray(arr) ? arr.filter((li) => li && li.recipe_id).map((li) => ({
+  recipe_id: li.recipe_id, qty: Number(li.qty || 0), unit: (li.unit || '').toLowerCase(),
+})) : []
+
+function buildIngredientDoc(body, existing) {
+  const now = new Date().toISOString()
+  return {
+    id: existing?.id || uuidv4(),
+    name: body.name,
+    category: body.category || '',
+    supplier: body.supplier || '',
+    purchase_qty: Number(body.purchase_qty),
+    purchase_unit: (body.purchase_unit || '').toLowerCase(),
+    purchase_price: Number(body.purchase_price),
+    recipe_unit: (body.recipe_unit || '').toLowerCase() || null,
+    density: body.density != null && body.density !== '' ? Number(body.density) : null,
+    created_at: existing?.created_at || now,
+    updated_at: now,
+  }
 }
 
 function buildRecipeDoc(body, existing) {
@@ -155,6 +198,7 @@ function buildRecipeDoc(body, existing) {
     yield_qty: Number(body.yield_qty || 1),
     yield_unit: (body.yield_unit || 'piece').toLowerCase(),
     yield_label: body.yield_label || 'serving',
+    density: body.density != null && body.density !== '' ? Number(body.density) : null,
     notes: body.notes || '',
     barista_notes: body.barista_notes || '',
     kitchen_notes: body.kitchen_notes || '',
@@ -163,7 +207,7 @@ function buildRecipeDoc(body, existing) {
     ingredients: cleanIngredientLines(body.ingredients),
     packaging_items: cleanPackagingLines(body.packaging_items),
     sub_recipes: cleanSubrecipeLines(body.sub_recipes),
-    packaging_cost: Number(body.packaging_cost || 0), // legacy scalar (still supported)
+    packaging_cost: Number(body.packaging_cost || 0),
     labour_cost: Number(body.labour_cost || 0),
     wastage_pct: Number(body.wastage_pct || 0),
     selling_price: body.selling_price != null && body.selling_price !== '' ? Number(body.selling_price) : null,
@@ -175,7 +219,8 @@ function buildRecipeDoc(body, existing) {
 }
 
 async function handler(request, { params }) {
-  const path = ((await params)?.path || []).join('/')
+  const resolved = await params
+  const path = (resolved?.path || []).join('/')
   const method = request.method
   const db = await getDb()
 
@@ -189,10 +234,7 @@ async function handler(request, { params }) {
         return NextResponse.json(items.map((i) => ({ ...i, _id: undefined, ...computeIngredientDerived(i) })))
       }
       if (method === 'POST') {
-        const body = await request.json(); const now = new Date().toISOString()
-        const doc = { id: uuidv4(), name: body.name, category: body.category || '', supplier: body.supplier || '',
-          purchase_qty: Number(body.purchase_qty), purchase_unit: (body.purchase_unit || '').toLowerCase(),
-          purchase_price: Number(body.purchase_price), created_at: now, updated_at: now }
+        const body = await request.json(); const doc = buildIngredientDoc(body)
         await db.collection('ingredients').insertOne(doc)
         return NextResponse.json({ ...doc, _id: undefined, ...computeIngredientDerived(doc) })
       }
@@ -213,11 +255,9 @@ async function handler(request, { params }) {
       }
       if (method === 'PUT') {
         const body = await request.json()
-        const update = { name: body.name, category: body.category || '', supplier: body.supplier || '',
-          purchase_qty: Number(body.purchase_qty), purchase_unit: (body.purchase_unit || '').toLowerCase(),
-          purchase_price: Number(body.purchase_price), updated_at: new Date().toISOString() }
-        await db.collection('ingredients').updateOne({ id }, { $set: update })
-        const doc = await db.collection('ingredients').findOne({ id })
+        const existing = await db.collection('ingredients').findOne({ id })
+        const doc = buildIngredientDoc({ ...body }, existing)
+        await db.collection('ingredients').updateOne({ id }, { $set: doc })
         return NextResponse.json({ ...doc, _id: undefined, ...computeIngredientDerived(doc) })
       }
       if (method === 'DELETE') { await db.collection('ingredients').deleteOne({ id }); return NextResponse.json({ ok: true }) }
@@ -294,7 +334,6 @@ async function handler(request, { params }) {
         const body = await request.json()
         const existing = await db.collection('recipes').findOne({ id })
         const doc = buildRecipeDoc({ ...body, id }, existing)
-        // guard against self-reference
         doc.sub_recipes = (doc.sub_recipes || []).filter((s) => s.recipe_id !== id)
         await db.collection('recipes').updateOne({ id }, { $set: doc })
         const { ingredientMap, packagingMap, recipeMap } = await loadMaps(db)
