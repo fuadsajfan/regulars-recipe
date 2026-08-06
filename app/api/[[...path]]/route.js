@@ -218,6 +218,34 @@ function buildRecipeDoc(body, existing) {
   }
 }
 
+const CATEGORY_TYPES = ['recipe', 'ingredient', 'packaging']
+const CATEGORY_DEFAULTS = {
+  recipe: ['Classics', 'Signature', 'Frappes', 'Thick Shakes', 'Tea', 'Coolers', 'Sundaes', 'Waffles', 'Sandwiches', 'Bites', 'Bakes'],
+  ingredient: ['Coffee', 'Milk', 'Tea', 'Chocolate', 'Sauces', 'Syrups', 'Bakery', 'Ice Cream', 'Produce', 'Miscellaneous'],
+  packaging: ['Cups', 'Lids', 'Boxes', 'Cutlery', 'Bags', 'Miscellaneous'],
+}
+const DEFAULT_PALETTE = ['#D6B78A', '#A5B4FC', '#86EFAC', '#FCD34D', '#FCA5A5', '#C4B5FD', '#67E8F9', '#F9A8D4']
+
+async function ensureCategoriesSeeded(db, type) {
+  if (!CATEGORY_TYPES.includes(type)) return
+  const existing = await db.collection('categories').countDocuments({ type })
+  if (existing > 0) return
+  const now = new Date().toISOString()
+  const docs = CATEGORY_DEFAULTS[type].map((name, i) => ({
+    id: uuidv4(), type, name, color: DEFAULT_PALETTE[i % DEFAULT_PALETTE.length],
+    order: i, is_default: true, created_at: now, updated_at: now,
+  }))
+  await db.collection('categories').insertMany(docs)
+}
+
+// Collection name for a category type (used for the rename/delete cascade)
+const collectionForType = (type) => type === 'recipe' ? 'recipes' : type === 'ingredient' ? 'ingredients' : 'packaging'
+
+async function categoryUsageCount(db, type, name) {
+  const c = collectionForType(type)
+  return db.collection(c).countDocuments({ category: name })
+}
+
 async function handler(request, { params }) {
   const resolved = await params
   const path = (resolved?.path || []).join('/')
@@ -226,6 +254,88 @@ async function handler(request, { params }) {
 
   try {
     if (path === '' || path === 'health') return NextResponse.json({ ok: true, service: 'regulars-recipe-costing' })
+
+    // ---------- Categories ----------
+    if (path === 'categories') {
+      if (method === 'GET') {
+        const type = new URL(request.url).searchParams.get('type')
+        if (type) {
+          await ensureCategoriesSeeded(db, type)
+          const rows = await db.collection('categories').find({ type }).sort({ order: 1, name: 1 }).toArray()
+          // enrich with usage counts
+          const enriched = await Promise.all(rows.map(async (r) => ({ ...r, _id: undefined, usage: await categoryUsageCount(db, type, r.name) })))
+          return NextResponse.json(enriched)
+        }
+        // all types
+        for (const t of CATEGORY_TYPES) await ensureCategoriesSeeded(db, t)
+        const rows = await db.collection('categories').find({}).sort({ type: 1, order: 1 }).toArray()
+        const enriched = await Promise.all(rows.map(async (r) => ({ ...r, _id: undefined, usage: await categoryUsageCount(db, r.type, r.name) })))
+        return NextResponse.json(enriched)
+      }
+      if (method === 'POST') {
+        const body = await request.json()
+        if (!CATEGORY_TYPES.includes(body.type)) return NextResponse.json({ error: 'Invalid type' }, { status: 400 })
+        if (!body.name || !String(body.name).trim()) return NextResponse.json({ error: 'Name required' }, { status: 400 })
+        const dup = await db.collection('categories').findOne({ type: body.type, name: String(body.name).trim() })
+        if (dup) return NextResponse.json({ error: 'A category with this name already exists' }, { status: 409 })
+        const maxOrder = await db.collection('categories').find({ type: body.type }).sort({ order: -1 }).limit(1).toArray()
+        const now = new Date().toISOString()
+        const doc = {
+          id: uuidv4(), type: body.type, name: String(body.name).trim(),
+          color: body.color || DEFAULT_PALETTE[0],
+          order: (maxOrder[0]?.order ?? -1) + 1, is_default: false,
+          created_at: now, updated_at: now,
+        }
+        await db.collection('categories').insertOne(doc)
+        return NextResponse.json({ ...doc, _id: undefined, usage: 0 })
+      }
+    }
+
+    if (path === 'categories/reorder' && method === 'PUT') {
+      const body = await request.json()
+      if (!CATEGORY_TYPES.includes(body.type) || !Array.isArray(body.ordered_ids)) return NextResponse.json({ error: 'Invalid payload' }, { status: 400 })
+      await Promise.all(body.ordered_ids.map((id, idx) =>
+        db.collection('categories').updateOne({ id, type: body.type }, { $set: { order: idx, updated_at: new Date().toISOString() } })
+      ))
+      return NextResponse.json({ ok: true })
+    }
+
+    if (path.startsWith('categories/')) {
+      const id = path.split('/')[1]
+      const existing = await db.collection('categories').findOne({ id })
+      if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+
+      if (method === 'PUT') {
+        const body = await request.json()
+        const newName = body.name != null ? String(body.name).trim() : existing.name
+        const newColor = body.color != null ? body.color : existing.color
+        if (!newName) return NextResponse.json({ error: 'Name required' }, { status: 400 })
+        // uniqueness check
+        if (newName !== existing.name) {
+          const dup = await db.collection('categories').findOne({ type: existing.type, name: newName })
+          if (dup) return NextResponse.json({ error: 'A category with this name already exists' }, { status: 409 })
+          // cascade rename to referenced collection
+          const c = collectionForType(existing.type)
+          await db.collection(c).updateMany({ category: existing.name }, { $set: { category: newName, updated_at: new Date().toISOString() } })
+        }
+        await db.collection('categories').updateOne({ id }, { $set: { name: newName, color: newColor, updated_at: new Date().toISOString() } })
+        const updated = await db.collection('categories').findOne({ id })
+        return NextResponse.json({ ...updated, _id: undefined, usage: await categoryUsageCount(db, updated.type, updated.name) })
+      }
+
+      if (method === 'DELETE') {
+        const reassignTo = new URL(request.url).searchParams.get('reassign_to') // optional: another category name of same type
+        const usage = await categoryUsageCount(db, existing.type, existing.name)
+        if (usage > 0) {
+          if (!reassignTo) return NextResponse.json({ error: `Category "${existing.name}" is used by ${usage} items. Provide reassign_to.`, usage }, { status: 409 })
+          const c = collectionForType(existing.type)
+          const targetVal = reassignTo === '__none__' ? '' : reassignTo
+          await db.collection(c).updateMany({ category: existing.name }, { $set: { category: targetVal, updated_at: new Date().toISOString() } })
+        }
+        await db.collection('categories').deleteOne({ id })
+        return NextResponse.json({ ok: true })
+      }
+    }
 
     // ---------- Ingredients ----------
     if (path === 'ingredients') {

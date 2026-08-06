@@ -40,7 +40,7 @@ const NAV = [
   { key: 'ingredients', label: 'Ingredients', icon: Package },
   { key: 'packaging', label: 'Packaging', icon: Box },
   { key: 'recipes', label: 'Recipes', icon: BookOpen },
-  { key: 'categories', label: 'Categories', icon: Tags, soon: true },
+  { key: 'categories', label: 'Categories', icon: Tags },
   { key: 'cost', label: 'Cost Analysis', icon: BarChart3, soon: true },
   { key: 'settings', label: 'Settings', icon: SettingsIcon, soon: true },
 ]
@@ -119,24 +119,42 @@ function App() {
   const [ingredients, setIngredients] = useState([])
   const [packaging, setPackaging] = useState([])
   const [recipes, setRecipes] = useState([])
+  const [categories, setCategories] = useState([])
   const [loading, setLoading] = useState(true)
   const [editingRecipeId, setEditingRecipeId] = useState(null)
   const [ingredientDetail, setIngredientDetail] = useState(null)
 
   const refresh = async () => {
     try {
-      const [i, p, r] = await Promise.all([
+      const [i, p, r, c] = await Promise.all([
         fetch('/api/ingredients').then(r => r.json()),
         fetch('/api/packaging').then(r => r.json()),
         fetch('/api/recipes').then(r => r.json()),
+        fetch('/api/categories').then(r => r.json()),
       ])
       setIngredients(Array.isArray(i) ? i : [])
       setPackaging(Array.isArray(p) ? p : [])
       setRecipes(Array.isArray(r) ? r : [])
+      setCategories(Array.isArray(c) ? c : [])
     } catch (e) { toast.error('Failed to load data') }
     finally { setLoading(false) }
   }
   useEffect(() => { refresh() }, [])
+
+  // Split categories by type — names only, ordered
+  const catByType = useMemo(() => {
+    const out = { recipe: [], ingredient: [], packaging: [] }
+    for (const c of categories) if (out[c.type]) out[c.type].push(c)
+    for (const k of Object.keys(out)) out[k].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    return out
+  }, [categories])
+  const recipeCategoryNames = useMemo(() => catByType.recipe.map(c => c.name), [catByType])
+  const ingredientCategoryNames = useMemo(() => catByType.ingredient.map(c => c.name), [catByType])
+  const packagingCategoryNames = useMemo(() => catByType.packaging.map(c => c.name), [catByType])
+  const categoryColor = useMemo(() => {
+    const m = {}; for (const c of categories) m[`${c.type}:${c.name}`] = c.color
+    return m
+  }, [categories])
 
   const seedAll = async () => {
     const demoIngredients = [
@@ -205,13 +223,19 @@ function App() {
             <div className="h-[60vh] flex items-center justify-center text-muted-foreground"><Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading…</div>
           ) : editingRecipeId !== null ? (
             <RecipeBuilder key={editingRecipeId} recipeId={editingRecipeId} recipes={recipes} ingredients={ingredients} packaging={packaging}
+              recipeCategoryNames={recipeCategoryNames}
               onClose={() => setEditingRecipeId(null)} onSaved={async () => { await refresh() }} />
           ) : view === 'ingredients' ? (
-            <IngredientsView ingredients={ingredients} recipes={recipes} onChange={refresh} onOpenDetail={setIngredientDetail} />
+            <IngredientsView ingredients={ingredients} recipes={recipes} onChange={refresh} onOpenDetail={setIngredientDetail}
+              ingredientCategoryNames={ingredientCategoryNames} categoryColor={categoryColor} />
           ) : view === 'packaging' ? (
-            <PackagingView packaging={packaging} onChange={refresh} />
+            <PackagingView packaging={packaging} onChange={refresh}
+              packagingCategoryNames={packagingCategoryNames} categoryColor={categoryColor} />
           ) : view === 'recipes' ? (
-            <RecipesView recipes={recipes} ingredients={ingredients} onOpen={(id) => setEditingRecipeId(id)} onNew={() => setEditingRecipeId('new')} onChange={refresh} />
+            <RecipesView recipes={recipes} ingredients={ingredients} onOpen={(id) => setEditingRecipeId(id)} onNew={() => setEditingRecipeId('new')} onChange={refresh}
+              recipeCategoryNames={recipeCategoryNames} categoryColor={categoryColor} />
+          ) : view === 'categories' ? (
+            <CategoriesView categories={categories} onChange={refresh} />
           ) : null}
         </div>
       </main>
@@ -222,7 +246,8 @@ function App() {
 }
 
 /* =============== INGREDIENTS =============== */
-function IngredientsView({ ingredients, recipes, onChange, onOpenDetail }) {
+function IngredientsView({ ingredients, recipes, onChange, onOpenDetail, ingredientCategoryNames, categoryColor }) {
+  const catList = (ingredientCategoryNames && ingredientCategoryNames.length) ? ingredientCategoryNames : ING_CATEGORIES
   const [query, setQuery] = useState('')
   const [openDialog, setOpenDialog] = useState(false)
   const [editing, setEditing] = useState(null)
@@ -281,7 +306,11 @@ function IngredientsView({ ingredients, recipes, onChange, onOpenDetail }) {
               ) : filtered.map((ing) => (
                 <tr key={ing.id} className="border-t border-border hover:bg-secondary/30 transition-colors cursor-pointer" onClick={() => onOpenDetail(ing)}>
                   <td className="px-5 py-3.5 font-medium">{ing.name}</td>
-                  <td className="px-5 py-3.5"><Badge variant="secondary" className="bg-secondary text-muted-foreground border-0 font-normal">{ing.category || '—'}</Badge></td>
+                  <td className="px-5 py-3.5">{ing.category ? (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-secondary text-muted-foreground text-xs">
+                      <span className="w-1.5 h-1.5 rounded-full" style={{ background: categoryColor?.[`ingredient:${ing.category}`] || '#666' }} />
+                      {ing.category}
+                    </span>) : <span className="text-muted-foreground">—</span>}</td>
                   <td className="px-5 py-3.5 text-muted-foreground">{ing.supplier || '—'}</td>
                   <td className="px-5 py-3.5 text-right tabular-nums">{rupees(ing.purchase_price)} <span className="text-muted-foreground text-xs">/ {fmt(ing.purchase_qty, 0)} {ing.purchase_unit}</span></td>
                   <td className="px-5 py-3.5 text-right tabular-nums text-primary">{ing.cost_per_gram != null ? rupees(ing.cost_per_gram, 4) : '—'}</td>
@@ -312,12 +341,12 @@ function IngredientsView({ ingredients, recipes, onChange, onOpenDetail }) {
         </div>
       </Card>
 
-      <IngredientDialog open={openDialog} onOpenChange={setOpenDialog} editing={editing} onSaved={async () => { setOpenDialog(false); await onChange() }} />
+      <IngredientDialog open={openDialog} onOpenChange={setOpenDialog} editing={editing} onSaved={async () => { setOpenDialog(false); await onChange() }} catList={catList} categoryColor={categoryColor} />
     </div>
   )
 }
 
-function IngredientDialog({ open, onOpenChange, editing, onSaved }) {
+function IngredientDialog({ open, onOpenChange, editing, onSaved, catList = ING_CATEGORIES, categoryColor = {} }) {
   const [form, setForm] = useState({ name: '', category: '', supplier: '', purchase_qty: '', purchase_unit: 'kg', purchase_price: '', density: '', recipe_unit: '' })
   const [saving, setSaving] = useState(false)
 
@@ -369,7 +398,7 @@ function IngredientDialog({ open, onOpenChange, editing, onSaved }) {
             <Field label="Category">
               <Select value={form.category} onValueChange={(v) => setForm({ ...form, category: v })}>
                 <SelectTrigger><SelectValue placeholder="Select" /></SelectTrigger>
-                <SelectContent>{ING_CATEGORIES.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                <SelectContent>{catList.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
               </Select>
             </Field>
             <Field label="Supplier"><Input value={form.supplier} onChange={(e) => setForm({ ...form, supplier: e.target.value })} placeholder="e.g. Amul" /></Field>
@@ -488,7 +517,8 @@ function IngredientDetailDialog({ ingredient, recipes, onOpenChange, onOpenRecip
 }
 
 /* =============== PACKAGING =============== */
-function PackagingView({ packaging, onChange }) {
+function PackagingView({ packaging, onChange, packagingCategoryNames, categoryColor }) {
+  const catList = (packagingCategoryNames && packagingCategoryNames.length) ? packagingCategoryNames : PACK_CATEGORIES
   const [query, setQuery] = useState('')
   const [openDialog, setOpenDialog] = useState(false)
   const [editing, setEditing] = useState(null)
@@ -575,12 +605,12 @@ function PackagingView({ packaging, onChange }) {
         </div>
       </Card>
 
-      <PackagingDialog open={openDialog} onOpenChange={setOpenDialog} editing={editing} onSaved={async () => { setOpenDialog(false); await onChange() }} />
+      <PackagingDialog open={openDialog} onOpenChange={setOpenDialog} editing={editing} onSaved={async () => { setOpenDialog(false); await onChange() }} catList={catList} />
     </div>
   )
 }
 
-function PackagingDialog({ open, onOpenChange, editing, onSaved }) {
+function PackagingDialog({ open, onOpenChange, editing, onSaved, catList = PACK_CATEGORIES }) {
   const [form, setForm] = useState({ name: '', category: 'Packaging', supplier: '', purchase_qty: '', purchase_price: '' })
   const [saving, setSaving] = useState(false)
 
@@ -621,7 +651,7 @@ function PackagingDialog({ open, onOpenChange, editing, onSaved }) {
             <Field label="Category">
               <Select value={form.category} onValueChange={(v) => setForm({ ...form, category: v })}>
                 <SelectTrigger><SelectValue placeholder="Select" /></SelectTrigger>
-                <SelectContent>{PACK_CATEGORIES.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                <SelectContent>{catList.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
               </Select>
             </Field>
             <Field label="Supplier"><Input value={form.supplier} onChange={(e) => setForm({ ...form, supplier: e.target.value })} /></Field>
@@ -649,7 +679,8 @@ function PackagingDialog({ open, onOpenChange, editing, onSaved }) {
 }
 
 /* =============== RECIPES LIST =============== */
-function RecipesView({ recipes, ingredients, onOpen, onNew, onChange }) {
+function RecipesView({ recipes, ingredients, onOpen, onNew, onChange, recipeCategoryNames, categoryColor }) {
+  const catList = (recipeCategoryNames && recipeCategoryNames.length) ? recipeCategoryNames : RECIPE_CATEGORIES
   const [query, setQuery] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('all')
 
@@ -680,7 +711,7 @@ function RecipesView({ recipes, ingredients, onOpen, onNew, onChange }) {
             <SelectTrigger className="w-40 bg-card"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All categories</SelectItem>
-              {RECIPE_CATEGORIES.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+              {catList.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
             </SelectContent>
           </Select>
           <Button onClick={onNew} disabled={ingredients.length === 0} className="bg-primary text-primary-foreground hover:bg-primary/90">
@@ -707,7 +738,12 @@ function RecipesView({ recipes, ingredients, onOpen, onNew, onChange }) {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <CardTitle className="text-[15.5px] font-semibold group-hover:text-primary transition-colors">{r.name}</CardTitle>
-                        {r.category && <Badge variant="secondary" className="bg-secondary text-muted-foreground border-0 font-normal text-[10.5px]">{r.category}</Badge>}
+                        {r.category && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-secondary text-muted-foreground text-[10.5px]">
+                            <span className="w-1.5 h-1.5 rounded-full" style={{ background: categoryColor?.[`recipe:${r.category}`] || '#666' }} />
+                            {r.category}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-muted-foreground mt-1">Yields {r.yield_qty} {r.yield_unit === 'piece' ? (r.yield_label || 'serving') : r.yield_unit}</div>
                     </div>
@@ -749,7 +785,8 @@ function RecipesView({ recipes, ingredients, onOpen, onNew, onChange }) {
 }
 
 /* =============== RECIPE BUILDER =============== */
-function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onSaved }) {
+function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onSaved, recipeCategoryNames }) {
+  const catList = (recipeCategoryNames && recipeCategoryNames.length) ? recipeCategoryNames : RECIPE_CATEGORIES
   const existing = recipeId !== 'new' ? recipes.find((r) => r.id === recipeId) : null
 
   const [form, setForm] = useState(() => existing ? {
@@ -919,7 +956,7 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
               <Field label="Category">
                 <Select value={form.category} onValueChange={(v) => setForm({ ...form, category: v })}>
                   <SelectTrigger><SelectValue placeholder="Category" /></SelectTrigger>
-                  <SelectContent>{RECIPE_CATEGORIES.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                  <SelectContent>{catList.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
                 </Select>
               </Field>
               <Field label="Yield qty"><Input type="number" step="any" value={form.yield_qty} onChange={(e) => setForm({ ...form, yield_qty: e.target.value })} /></Field>
@@ -1179,6 +1216,232 @@ function RecipeBuilder({ recipeId, recipes, ingredients, packaging, onClose, onS
         </div>
       </div>
     </div>
+  )
+}
+
+/* =============== CATEGORIES =============== */
+function CategoriesView({ categories, onChange }) {
+  const [tab, setTab] = useState('recipe')
+  const [openDialog, setOpenDialog] = useState(false)
+  const [editing, setEditing] = useState(null)
+  const [deleting, setDeleting] = useState(null)
+
+  const byType = useMemo(() => {
+    const out = { recipe: [], ingredient: [], packaging: [] }
+    for (const c of categories) if (out[c.type]) out[c.type].push(c)
+    for (const k of Object.keys(out)) out[k].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    return out
+  }, [categories])
+
+  const active = byType[tab] || []
+  const typeLabels = { recipe: 'Recipe Categories', ingredient: 'Ingredient Categories', packaging: 'Packaging Categories' }
+  const typeHints  = { recipe: 'Group your menu items — Classics, Signature, Frappes, etc.', ingredient: 'Group what you buy — Coffee, Milk, Sauces, etc.', packaging: 'Group packaging items — Cups, Lids, Boxes, etc.' }
+
+  const move = async (id, dir) => {
+    const idx = active.findIndex(c => c.id === id)
+    const swap = dir === 'up' ? idx - 1 : idx + 1
+    if (swap < 0 || swap >= active.length) return
+    const arr = [...active]
+    const [x] = arr.splice(idx, 1); arr.splice(swap, 0, x)
+    await fetch('/api/categories/reorder', { method: 'PUT', body: JSON.stringify({ type: tab, ordered_ids: arr.map(c => c.id) }) })
+    await onChange()
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Categories</h1>
+          <p className="text-muted-foreground text-sm mt-1">Rename, recolour, reorder or add your own. Changes ripple through every recipe and ingredient instantly.</p>
+        </div>
+        <Button onClick={() => { setEditing(null); setOpenDialog(true) }} className="bg-primary text-primary-foreground hover:bg-primary/90">
+          <Plus className="w-4 h-4 mr-1.5" /> New Category
+        </Button>
+      </div>
+
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList className="bg-secondary/40">
+          <TabsTrigger value="recipe" className="data-[state=active]:bg-primary/15 data-[state=active]:text-primary">Recipe</TabsTrigger>
+          <TabsTrigger value="ingredient" className="data-[state=active]:bg-primary/15 data-[state=active]:text-primary">Ingredient</TabsTrigger>
+          <TabsTrigger value="packaging" className="data-[state=active]:bg-primary/15 data-[state=active]:text-primary">Packaging</TabsTrigger>
+        </TabsList>
+
+        {CATEGORY_TYPES.map((t) => (
+          <TabsContent key={t} value={t} className="mt-4">
+            <Card className="bg-card border-border card-elevated overflow-hidden">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-[15px]">{typeLabels[t]}</CardTitle>
+                <div className="text-[12.5px] text-muted-foreground">{typeHints[t]}</div>
+              </CardHeader>
+              <CardContent className="p-0">
+                <table className="w-full text-sm">
+                  <thead className="text-[11.5px] uppercase tracking-wider text-muted-foreground bg-secondary/50">
+                    <tr>
+                      <th className="text-left font-medium px-5 py-3 w-16">Order</th>
+                      <th className="text-left font-medium px-5 py-3">Name</th>
+                      <th className="text-left font-medium px-5 py-3">Colour</th>
+                      <th className="text-right font-medium px-5 py-3">Items in use</th>
+                      <th className="px-5 py-3"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(byType[t] || []).length === 0 ? (
+                      <tr><td colSpan={5} className="px-5 py-14 text-center text-muted-foreground">No categories yet.</td></tr>
+                    ) : byType[t].map((c, idx) => (
+                      <tr key={c.id} className="border-t border-border hover:bg-secondary/30 transition-colors">
+                        <td className="px-5 py-3">
+                          <div className="flex items-center gap-0.5">
+                            <Button size="icon" variant="ghost" className="h-6 w-6" disabled={idx === 0} onClick={() => move(c.id, 'up')} title="Move up"><span aria-hidden>↑</span></Button>
+                            <Button size="icon" variant="ghost" className="h-6 w-6" disabled={idx === byType[t].length - 1} onClick={() => move(c.id, 'down')} title="Move down"><span aria-hidden>↓</span></Button>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3 font-medium">
+                          <span className="inline-flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full" style={{ background: c.color }} />
+                            {c.name}
+                            {c.is_default && <span className="text-[10px] uppercase tracking-wider text-muted-foreground">Default</span>}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3">
+                          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <span className="w-4 h-4 rounded-md border border-border" style={{ background: c.color }} /> {c.color}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <Badge variant="outline" className="border-border text-muted-foreground font-normal">{c.usage} {c.usage === 1 ? 'item' : 'items'}</Badge>
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <div className="flex items-center justify-end gap-0.5">
+                            <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => { setEditing(c); setOpenDialog(true) }}><Pencil className="w-3.5 h-3.5" /></Button>
+                            <Button size="icon" variant="ghost" className="h-8 w-8 hover:text-destructive" onClick={() => setDeleting(c)}><Trash2 className="w-3.5 h-3.5" /></Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        ))}
+      </Tabs>
+
+      <CategoryDialog open={openDialog} onOpenChange={setOpenDialog} editing={editing} type={tab} onSaved={async () => { setOpenDialog(false); await onChange() }} />
+      <DeleteCategoryDialog category={deleting} siblings={active} onClose={() => setDeleting(null)} onDeleted={onChange} />
+    </div>
+  )
+}
+
+const CATEGORY_TYPES = ['recipe', 'ingredient', 'packaging']
+const COLOR_PALETTE = ['#D6B78A', '#A5B4FC', '#86EFAC', '#FCD34D', '#FCA5A5', '#C4B5FD', '#67E8F9', '#F9A8D4']
+
+function CategoryDialog({ open, onOpenChange, editing, type, onSaved }) {
+  const [form, setForm] = useState({ name: '', color: COLOR_PALETTE[0] })
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (open) {
+      if (editing) setForm({ name: editing.name || '', color: editing.color || COLOR_PALETTE[0] })
+      else setForm({ name: '', color: COLOR_PALETTE[0] })
+    }
+  }, [open, editing])
+
+  const save = async () => {
+    if (!form.name.trim()) { toast.error('Name required'); return }
+    setSaving(true)
+    try {
+      const url = editing ? `/api/categories/${editing.id}` : '/api/categories'
+      const method = editing ? 'PUT' : 'POST'
+      const payload = editing ? { name: form.name, color: form.color } : { type, name: form.name, color: form.color }
+      const res = await fetch(url, { method, body: JSON.stringify(payload) })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Save failed')
+      toast.success(editing ? 'Category updated — items using it were renamed automatically' : 'Category added')
+      onSaved()
+    } catch (e) { toast.error(String(e.message || e)) } finally { setSaving(false) }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="bg-card border-border sm:max-w-[440px]">
+        <DialogHeader><DialogTitle>{editing ? `Edit ${editing.type} category` : `New ${type} category`}</DialogTitle></DialogHeader>
+        <div className="space-y-4 py-2">
+          <Field label="Name"><Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Iced Drinks" autoFocus /></Field>
+          <Field label="Colour">
+            <div className="flex flex-wrap gap-2">
+              {COLOR_PALETTE.map((c) => (
+                <button key={c} onClick={() => setForm({ ...form, color: c })}
+                  className={`w-7 h-7 rounded-md border transition-all ${form.color === c ? 'ring-2 ring-primary ring-offset-2 ring-offset-card border-transparent scale-110' : 'border-border hover:scale-105'}`}
+                  style={{ background: c }} aria-label={c} />
+              ))}
+            </div>
+          </Field>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button onClick={save} disabled={saving} className="bg-primary text-primary-foreground hover:bg-primary/90">
+            {saving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />} Save
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function DeleteCategoryDialog({ category, siblings, onClose, onDeleted }) {
+  const [reassign, setReassign] = useState('__none__')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { setReassign('__none__') }, [category?.id])
+
+  const doDelete = async () => {
+    if (!category) return
+    setBusy(true)
+    try {
+      const q = category.usage > 0 ? `?reassign_to=${encodeURIComponent(reassign)}` : ''
+      const res = await fetch(`/api/categories/${category.id}${q}`, { method: 'DELETE' })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Delete failed')
+      toast.success('Category deleted')
+      await onDeleted(); onClose()
+    } catch (e) { toast.error(String(e.message || e)) } finally { setBusy(false) }
+  }
+
+  const options = (siblings || []).filter((s) => s.id !== category?.id)
+
+  return (
+    <Dialog open={!!category} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="bg-card border-border sm:max-w-[440px]">
+        {category && (<>
+          <DialogHeader>
+            <DialogTitle>Delete "{category.name}"?</DialogTitle>
+            <DialogDescription>
+              {category.usage > 0
+                ? `${category.usage} ${category.usage === 1 ? 'item uses' : 'items use'} this category. Choose where to move them.`
+                : 'This category is not in use — safe to delete.'}
+            </DialogDescription>
+          </DialogHeader>
+          {category.usage > 0 && (
+            <div className="py-2">
+              <Field label="Reassign items to">
+                <Select value={reassign} onValueChange={setReassign}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">Leave uncategorized</SelectItem>
+                    {options.map((o) => <SelectItem key={o.id} value={o.name}>{o.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="ghost" onClick={onClose}>Cancel</Button>
+            <Button onClick={doDelete} disabled={busy} className="bg-destructive hover:bg-destructive/90 text-destructive-foreground">
+              {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Trash2 className="w-4 h-4 mr-2" />} Delete
+            </Button>
+          </DialogFooter>
+        </>)}
+      </DialogContent>
+    </Dialog>
   )
 }
 
